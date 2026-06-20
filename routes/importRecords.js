@@ -1,0 +1,271 @@
+const express = require('express');
+const router = express.Router();
+const ImportRecord = require('../models/ImportRecord');
+const Port = require('../models/Port');
+const FruitCategory = require('../models/FruitCategory');
+const sequelize = require('../config/database');
+const { Op } = require('sequelize');
+
+function filterSuspendedCategories(records, yearMonth) {
+  if (!yearMonth) return records;
+  const year = parseInt(yearMonth.substring(0, 4));
+  const month = parseInt(yearMonth.substring(5, 7));
+  
+  return records.filter(record => {
+    const category = record.category;
+    if (!category || category.status !== '暂停') return true;
+    if (!category.suspensionDate) return true;
+    
+    const suspendYear = parseInt(category.suspensionDate.substring(0, 4));
+    const suspendMonth = parseInt(category.suspensionDate.substring(5, 7));
+    
+    return !(year > suspendYear || (year === suspendYear && month >= suspendMonth));
+  });
+}
+
+router.get('/', async (req, res) => {
+  try {
+    const { 
+      portId, categoryId, yearMonth, 
+      startMonth, endMonth,
+      sourceCountry, includeSuspended = 'false',
+      page = 1, pageSize = 20 
+    } = req.query;
+
+    const where = {};
+    if (portId) where.portId = portId;
+    if (categoryId) where.categoryId = categoryId;
+    
+    if (yearMonth) {
+      where.yearMonth = yearMonth;
+    } else if (startMonth || endMonth) {
+      const ymWhere = {};
+      if (startMonth) ymWhere[Op.gte] = startMonth;
+      if (endMonth) ymWhere[Op.lte] = endMonth;
+      where.yearMonth = ymWhere;
+    }
+
+    const offset = (parseInt(page) - 1) * parseInt(pageSize);
+    const limit = parseInt(pageSize);
+
+    const categoryInclude = {
+      model: FruitCategory,
+      as: 'category',
+      attributes: ['id', 'name', 'sourceCountry', 'status', 'suspensionDate']
+    };
+    if (sourceCountry) {
+      categoryInclude.where = { sourceCountry };
+    }
+
+    const portInclude = {
+      model: Port,
+      as: 'port',
+      attributes: ['id', 'name', 'type']
+    };
+
+    const { count, rows } = await ImportRecord.findAndCountAll({
+      where,
+      include: [portInclude, categoryInclude],
+      offset,
+      limit,
+      order: [['yearMonth', 'DESC'], ['portId', 'ASC']]
+    });
+
+    let records = rows.map(r => r.toJSON());
+    
+    if (includeSuspended !== 'true') {
+      const checkYM = yearMonth || (records.length > 0 ? records[0].yearMonth : null);
+      records = filterSuspendedCategories(records, checkYM);
+    }
+
+    res.json({
+      code: 0,
+      message: 'success',
+      data: {
+        list: records,
+        total: records.length,
+        page: parseInt(page),
+        pageSize: parseInt(pageSize)
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ code: 1, message: error.message });
+  }
+});
+
+router.get('/:id', async (req, res) => {
+  try {
+    const record = await ImportRecord.findByPk(req.params.id, {
+      include: [
+        { model: Port, as: 'port' },
+        { model: FruitCategory, as: 'category' }
+      ]
+    });
+    if (!record) {
+      return res.status(404).json({ code: 1, message: '记录不存在' });
+    }
+    res.json({ code: 0, message: 'success', data: record.toJSON() });
+  } catch (error) {
+    res.status(500).json({ code: 1, message: error.message });
+  }
+});
+
+router.post('/', async (req, res) => {
+  try {
+    const { portId, categoryId, yearMonth, quantity, value, batchCount, remarks } = req.body;
+
+    if (!portId || !categoryId || !yearMonth) {
+      return res.status(400).json({ code: 1, message: '口岸、品类、年月为必填项' });
+    }
+
+    if (!/^\d{4}-\d{2}$/.test(yearMonth)) {
+      return res.status(400).json({ code: 1, message: '年月格式应为YYYY-MM' });
+    }
+
+    const port = await Port.findByPk(portId);
+    if (!port) {
+      return res.status(400).json({ code: 1, message: '指定的口岸不存在' });
+    }
+
+    const category = await FruitCategory.findByPk(categoryId);
+    if (!category) {
+      return res.status(400).json({ code: 1, message: '指定的品类不存在' });
+    }
+
+    if (category.status !== '已准入') {
+      return res.status(400).json({ code: 1, message: `该品类当前状态为"${category.status}"，不可记录进口数据` });
+    }
+
+    const applicablePortIds = category.applicablePortIds || [];
+    if (!applicablePortIds.includes(parseInt(portId))) {
+      return res.status(400).json({ code: 1, message: '该品类不适用于指定口岸' });
+    }
+
+    const existing = await ImportRecord.findOne({
+      where: { portId, categoryId, yearMonth }
+    });
+    if (existing) {
+      return res.status(400).json({ code: 1, message: '该口岸该品类该月份已有记录，请使用更新接口' });
+    }
+
+    const record = await ImportRecord.create({
+      portId,
+      categoryId,
+      yearMonth,
+      quantity: quantity || 0,
+      value: value || 0,
+      batchCount: batchCount || 0,
+      remarks
+    });
+
+    res.json({ code: 0, message: '创建成功', data: record.toJSON() });
+  } catch (error) {
+    res.status(500).json({ code: 1, message: error.message });
+  }
+});
+
+router.put('/:id', async (req, res) => {
+  try {
+    const record = await ImportRecord.findByPk(req.params.id);
+    if (!record) {
+      return res.status(404).json({ code: 1, message: '记录不存在' });
+    }
+
+    const { quantity, value, batchCount, remarks } = req.body;
+    const updateData = {};
+    
+    if (quantity !== undefined) updateData.quantity = quantity;
+    if (value !== undefined) updateData.value = value;
+    if (batchCount !== undefined) updateData.batchCount = batchCount;
+    if (remarks !== undefined) updateData.remarks = remarks;
+
+    await record.update(updateData);
+    res.json({ code: 0, message: '更新成功', data: record.toJSON() });
+  } catch (error) {
+    res.status(500).json({ code: 1, message: error.message });
+  }
+});
+
+router.delete('/:id', async (req, res) => {
+  try {
+    const record = await ImportRecord.findByPk(req.params.id);
+    if (!record) {
+      return res.status(404).json({ code: 1, message: '记录不存在' });
+    }
+
+    await record.destroy();
+    res.json({ code: 0, message: '删除成功' });
+  } catch (error) {
+    res.status(500).json({ code: 1, message: error.message });
+  }
+});
+
+router.post('/batch', async (req, res) => {
+  try {
+    const { records } = req.body;
+    if (!Array.isArray(records) || records.length === 0) {
+      return res.status(400).json({ code: 1, message: '请提供记录数组' });
+    }
+
+    const created = [];
+    const errors = [];
+
+    for (let i = 0; i < records.length; i++) {
+      const rec = records[i];
+      try {
+        if (!rec.portId || !rec.categoryId || !rec.yearMonth) {
+          errors.push({ index: i, message: '口岸、品类、年月为必填项' });
+          continue;
+        }
+
+        const category = await FruitCategory.findByPk(rec.categoryId);
+        if (!category || category.status !== '已准入') {
+          errors.push({ index: i, message: '品类不存在或未准入' });
+          continue;
+        }
+
+        const existing = await ImportRecord.findOne({
+          where: { portId: rec.portId, categoryId: rec.categoryId, yearMonth: rec.yearMonth }
+        });
+
+        if (existing) {
+          await existing.update({
+            quantity: rec.quantity || 0,
+            value: rec.value || 0,
+            batchCount: rec.batchCount || 0,
+            remarks: rec.remarks
+          });
+          created.push({ index: i, id: existing.id, action: 'updated' });
+        } else {
+          const newRec = await ImportRecord.create({
+            portId: rec.portId,
+            categoryId: rec.categoryId,
+            yearMonth: rec.yearMonth,
+            quantity: rec.quantity || 0,
+            value: rec.value || 0,
+            batchCount: rec.batchCount || 0,
+            remarks: rec.remarks
+          });
+          created.push({ index: i, id: newRec.id, action: 'created' });
+        }
+      } catch (e) {
+        errors.push({ index: i, message: e.message });
+      }
+    }
+
+    res.json({
+      code: errors.length > 0 ? 1 : 0,
+      message: errors.length > 0 ? '部分记录处理失败' : '批量处理成功',
+      data: {
+        success: created.length,
+        failed: errors.length,
+        details: created,
+        errors
+      }
+    });
+  } catch (error) {
+    res.status(500).json({ code: 1, message: error.message });
+  }
+});
+
+module.exports = router;

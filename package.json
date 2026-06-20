@@ -1,0 +1,30 @@
+{
+  "name": "zj-00374-portlog",
+  "version": "1.0.0",
+  "description": "广西口岸东盟水果进口台账管理系统后端API",
+  "main": "app.js",
+  "scripts": {
+    "start": "node app.js",
+    "dev": "node app.js",
+    "init-db": "node scripts/initDB.js",
+    "reset-db": "rm -f database.sqlite && node scripts/initDB.js",
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [
+    "广西",
+    "口岸",
+    "东盟",
+    "水果",
+    "进口",
+    "台账"
+  ],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "body-parser": "^2.3.0",
+    "cors": "^2.8.6",
+    "express": "^5.2.1",
+    "sequelize": "^6.37.8",
+    "sqlite3": "^6.0.1"
+  }
+}
