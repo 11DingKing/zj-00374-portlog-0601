@@ -7,6 +7,7 @@ const FruitCategory = require("../models/FruitCategory");
 const Policy = require("../models/Policy");
 const sequelize = require("../config/database");
 const { Op } = require("sequelize");
+const { buildCategoryInclude } = require("../utils/queryFilters");
 
 async function matchPoliciesForRecord(portId, categoryId, yearMonth) {
   const yearMonthDate = `${yearMonth}-01`;
@@ -67,26 +68,6 @@ async function autoTagRecord(recordId, portId, categoryId, yearMonth) {
   }
 }
 
-function filterSuspendedCategories(records, yearMonth) {
-  if (!yearMonth) return records;
-  const year = parseInt(yearMonth.substring(0, 4));
-  const month = parseInt(yearMonth.substring(5, 7));
-
-  return records.filter((record) => {
-    const category = record.category;
-    if (!category || category.status !== "暂停") return true;
-    if (!category.suspensionDate) return true;
-
-    const suspendYear = parseInt(category.suspensionDate.substring(0, 4));
-    const suspendMonth = parseInt(category.suspensionDate.substring(5, 7));
-
-    return !(
-      year > suspendYear ||
-      (year === suspendYear && month >= suspendMonth)
-    );
-  });
-}
-
 router.get("/", async (req, res) => {
   try {
     const {
@@ -128,14 +109,11 @@ router.get("/", async (req, res) => {
     const offset = (parseInt(page) - 1) * parseInt(pageSize);
     const limit = parseInt(pageSize);
 
-    const categoryInclude = {
-      model: FruitCategory,
-      as: "category",
+    const categoryInclude = buildCategoryInclude({
+      includeSuspended,
+      sourceCountry,
       attributes: ["id", "name", "sourceCountry", "status", "suspensionDate"],
-    };
-    if (sourceCountry) {
-      categoryInclude.where = { sourceCountry };
-    }
+    });
 
     const portInclude = {
       model: Port,
@@ -163,6 +141,7 @@ router.get("/", async (req, res) => {
     const { count, rows } = await ImportRecord.findAndCountAll({
       where,
       include: includeArr,
+      subQuery: false,
       offset,
       limit,
       order: [
@@ -171,20 +150,14 @@ router.get("/", async (req, res) => {
       ],
     });
 
-    let records = rows.map((r) => r.toJSON());
-
-    if (includeSuspended !== "true") {
-      const checkYM =
-        yearMonth || (records.length > 0 ? records[0].yearMonth : null);
-      records = filterSuspendedCategories(records, checkYM);
-    }
+    const records = rows.map((r) => r.toJSON());
 
     res.json({
       code: 0,
       message: "success",
       data: {
         list: records,
-        total: records.length,
+        total: count,
         page: parseInt(page),
         pageSize: parseInt(pageSize),
       },
@@ -257,12 +230,10 @@ router.post("/", async (req, res) => {
     }
 
     if (category.status !== "已准入") {
-      return res
-        .status(400)
-        .json({
-          code: 1,
-          message: `该品类当前状态为"${category.status}"，不可记录进口数据`,
-        });
+      return res.status(400).json({
+        code: 1,
+        message: `该品类当前状态为"${category.status}"，不可记录进口数据`,
+      });
     }
 
     const applicablePortIds = category.applicablePortIds || [];
@@ -276,12 +247,10 @@ router.post("/", async (req, res) => {
       where: { portId, categoryId, yearMonth },
     });
     if (existing) {
-      return res
-        .status(400)
-        .json({
-          code: 1,
-          message: "该口岸该品类该月份已有记录，请使用更新接口",
-        });
+      return res.status(400).json({
+        code: 1,
+        message: "该口岸该品类该月份已有记录，请使用更新接口",
+      });
     }
 
     const record = await ImportRecord.create({

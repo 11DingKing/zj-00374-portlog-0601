@@ -11,6 +11,8 @@ const PolicyPort = require("../models/PolicyPort");
 const PolicyCategory = require("../models/PolicyCategory");
 const ImportRecordPolicy = require("../models/ImportRecordPolicy");
 
+const { buildCategoryInclude } = require("../utils/queryFilters");
+
 function getYearFromYM(ym) {
   return parseInt(ym.substring(0, 4));
 }
@@ -26,19 +28,25 @@ function calcYoY(curr, last) {
   return parseFloat((((curr - last) / last) * 100).toFixed(2));
 }
 
+function buildYearMonthWhere({ yearMonth, startMonth, endMonth }) {
+  const where = {};
+  if (yearMonth) {
+    where.yearMonth = yearMonth;
+  } else if (startMonth || endMonth) {
+    const ymWhere = {};
+    if (startMonth) ymWhere[Op.gte] = startMonth;
+    if (endMonth) ymWhere[Op.lte] = endMonth;
+    where.yearMonth = ymWhere;
+  }
+  return where;
+}
+
 router.get("/overview", async (req, res) => {
   try {
-    const { yearMonth, startMonth, endMonth } = req.query;
+    const { yearMonth, startMonth, endMonth, includeSuspended = "false" } =
+      req.query;
 
-    const where = {};
-    if (yearMonth) {
-      where.yearMonth = yearMonth;
-    } else if (startMonth || endMonth) {
-      const ymWhere = {};
-      if (startMonth) ymWhere[Op.gte] = startMonth;
-      if (endMonth) ymWhere[Op.lte] = endMonth;
-      where.yearMonth = ymWhere;
-    }
+    const recordWhere = buildYearMonthWhere({ yearMonth, startMonth, endMonth });
 
     const [portCount, categoryStats, importStats] = await Promise.all([
       Port.count(),
@@ -47,22 +55,22 @@ router.get("/overview", async (req, res) => {
         group: ["status"],
       }),
       ImportRecord.findAll({
-        where,
+        where: recordWhere,
         attributes: [
           [fn("SUM", col("quantity")), "totalQuantity"],
           [fn("SUM", col("value")), "totalValue"],
           [fn("SUM", col("batch_count")), "totalBatches"],
           [fn("COUNT", fn("DISTINCT", col("port_id"))), "activePorts"],
-          [fn("COUNT", fn("DISTINCT", col("category_id"))), "activeCategories"],
+          [
+            fn("COUNT", fn("DISTINCT", col("category_id"))),
+            "activeCategories",
+          ],
         ],
         include: [
-          {
-            model: FruitCategory,
-            as: "category",
+          buildCategoryInclude({
+            includeSuspended,
             attributes: [],
-            where: { status: "已准入" },
-            required: true,
-          },
+          }),
         ],
         raw: true,
       }),
@@ -103,31 +111,23 @@ router.get("/overview", async (req, res) => {
 
 router.get("/by-port", async (req, res) => {
   try {
-    const { portId, yearMonth, startMonth, endMonth, sourceCountry } =
-      req.query;
+    const {
+      portId,
+      yearMonth,
+      startMonth,
+      endMonth,
+      sourceCountry,
+      includeSuspended = "false",
+    } = req.query;
 
-    const recordWhere = {};
+    const recordWhere = buildYearMonthWhere({ yearMonth, startMonth, endMonth });
     if (portId) recordWhere.portId = portId;
 
-    if (yearMonth) {
-      recordWhere.yearMonth = yearMonth;
-    } else if (startMonth || endMonth) {
-      const ymWhere = {};
-      if (startMonth) ymWhere[Op.gte] = startMonth;
-      if (endMonth) ymWhere[Op.lte] = endMonth;
-      recordWhere.yearMonth = ymWhere;
-    }
-
-    const categoryInclude = {
-      model: FruitCategory,
-      as: "category",
+    const categoryInclude = buildCategoryInclude({
+      includeSuspended,
+      sourceCountry,
       attributes: ["id", "name", "sourceCountry", "status"],
-      where: { status: "已准入" },
-      required: true,
-    };
-    if (sourceCountry) {
-      categoryInclude.where.sourceCountry = sourceCountry;
-    }
+    });
 
     const records = await ImportRecord.findAll({
       where: recordWhere,
@@ -148,6 +148,7 @@ router.get("/by-port", async (req, res) => {
       ],
       group: ["port_id"],
       order: [[fn("SUM", col("value")), "DESC"]],
+      subQuery: false,
       raw: true,
       nest: true,
     });
@@ -184,24 +185,28 @@ router.get("/by-category", async (req, res) => {
       portId,
       sourceCountry,
       name,
+      includeSuspended = "false",
     } = req.query;
 
-    const recordWhere = {};
+    const recordWhere = buildYearMonthWhere({ yearMonth, startMonth, endMonth });
     if (portId) recordWhere.portId = portId;
 
-    if (yearMonth) {
-      recordWhere.yearMonth = yearMonth;
-    } else if (startMonth || endMonth) {
-      const ymWhere = {};
-      if (startMonth) ymWhere[Op.gte] = startMonth;
-      if (endMonth) ymWhere[Op.lte] = endMonth;
-      recordWhere.yearMonth = ymWhere;
+    const categoryAttrs = ["id", "name", "sourceCountry", "firstApprovalDate"];
+    const categoryInclude = buildCategoryInclude({
+      includeSuspended,
+      sourceCountry,
+      attributes: categoryAttrs,
+    });
+    if (categoryId) {
+      categoryInclude.where = categoryInclude.where || {};
+      categoryInclude.where.id = categoryId;
+      categoryInclude.required = true;
     }
-
-    const categoryWhere = { status: "已准入" };
-    if (categoryId) categoryWhere.id = categoryId;
-    if (sourceCountry) categoryWhere.sourceCountry = sourceCountry;
-    if (name) categoryWhere.name = { [Op.like]: `%${name}%` };
+    if (name) {
+      categoryInclude.where = categoryInclude.where || {};
+      categoryInclude.where.name = { [Op.like]: `%${name}%` };
+      categoryInclude.required = true;
+    }
 
     const records = await ImportRecord.findAll({
       where: recordWhere,
@@ -212,17 +217,10 @@ router.get("/by-category", async (req, res) => {
         [fn("SUM", col("batch_count")), "totalBatches"],
         [fn("COUNT", fn("DISTINCT", col("port_id"))), "portCount"],
       ],
-      include: [
-        {
-          model: FruitCategory,
-          as: "category",
-          attributes: ["id", "name", "sourceCountry", "firstApprovalDate"],
-          where: categoryWhere,
-          required: true,
-        },
-      ],
+      include: [categoryInclude],
       group: ["category_id"],
       order: [[fn("SUM", col("value")), "DESC"]],
+      subQuery: false,
       raw: true,
       nest: true,
     });
@@ -251,19 +249,16 @@ router.get("/by-category", async (req, res) => {
 
 router.get("/by-country", async (req, res) => {
   try {
-    const { yearMonth, startMonth, endMonth, portId } = req.query;
+    const {
+      yearMonth,
+      startMonth,
+      endMonth,
+      portId,
+      includeSuspended = "false",
+    } = req.query;
 
-    const recordWhere = {};
+    const recordWhere = buildYearMonthWhere({ yearMonth, startMonth, endMonth });
     if (portId) recordWhere.portId = portId;
-
-    if (yearMonth) {
-      recordWhere.yearMonth = yearMonth;
-    } else if (startMonth || endMonth) {
-      const ymWhere = {};
-      if (startMonth) ymWhere[Op.gte] = startMonth;
-      if (endMonth) ymWhere[Op.lte] = endMonth;
-      recordWhere.yearMonth = ymWhere;
-    }
 
     const records = await ImportRecord.findAll({
       where: recordWhere,
@@ -275,16 +270,14 @@ router.get("/by-country", async (req, res) => {
         [fn("COUNT", fn("DISTINCT", col("port_id"))), "portCount"],
       ],
       include: [
-        {
-          model: FruitCategory,
-          as: "category",
+        buildCategoryInclude({
+          includeSuspended,
           attributes: ["sourceCountry"],
-          where: { status: "已准入" },
-          required: true,
-        },
+        }),
       ],
       group: ["category.source_country"],
       order: [[fn("SUM", col("value")), "DESC"]],
+      subQuery: false,
       raw: true,
       nest: true,
     });
@@ -378,7 +371,7 @@ router.get("/port/:id/approved-categories", async (req, res) => {
 router.get("/category/:id/yoy", async (req, res) => {
   try {
     const categoryId = parseInt(req.params.id);
-    const { yearMonth, portId } = req.query;
+    const { yearMonth, portId, includeSuspended = "false" } = req.query;
 
     if (!yearMonth || !/^\d{4}-\d{2}$/.test(yearMonth)) {
       return res
@@ -419,13 +412,10 @@ router.get("/category/:id/yoy", async (req, res) => {
           [fn("SUM", col("value")), "val"],
         ],
         include: [
-          {
-            model: FruitCategory,
-            as: "category",
+          buildCategoryInclude({
+            includeSuspended,
             attributes: [],
-            where: { status: "已准入" },
-            required: true,
-          },
+          }),
         ],
         raw: true,
       });
@@ -450,16 +440,14 @@ router.get("/category/:id/yoy", async (req, res) => {
           [fn("SUM", col("value")), "val"],
         ],
         include: [
-          {
-            model: FruitCategory,
-            as: "category",
+          buildCategoryInclude({
+            includeSuspended,
             attributes: [],
-            where: { status: "已准入" },
-            required: true,
-          },
+          }),
         ],
         group: ["yearMonth"],
         order: [["yearMonth", "ASC"]],
+        subQuery: false,
         raw: true,
       });
       return records.map((r) => ({
@@ -492,11 +480,6 @@ router.get("/category/:id/yoy", async (req, res) => {
       fetchMonthly(currentStart, currentMonthEnd),
       fetchMonthly(lastYearStart, lastYearMonthEnd),
     ]);
-
-    const calcYoY = (curr, last) => {
-      if (last === 0) return curr > 0 ? null : 0;
-      return parseFloat((((curr - last) / last) * 100).toFixed(2));
-    };
 
     res.json({
       code: 0,
@@ -545,6 +528,7 @@ router.get("/time-series", async (req, res) => {
       portId,
       categoryId,
       sourceCountry,
+      includeSuspended = "false",
     } = req.query;
 
     if (!startMonth || !endMonth) {
@@ -559,53 +543,60 @@ router.get("/time-series", async (req, res) => {
     if (portId) recordWhere.portId = portId;
     if (categoryId) recordWhere.categoryId = categoryId;
 
-    const categoryInclude = {
-      model: FruitCategory,
-      as: "category",
+    const categoryInclude = buildCategoryInclude({
+      includeSuspended,
+      sourceCountry,
       attributes: ["sourceCountry"],
-      where: { status: "已准入" },
-      required: true,
-    };
-    if (sourceCountry) {
-      categoryInclude.where.sourceCountry = sourceCountry;
-    }
+    });
 
-    let groupField;
+    const baseAttrs = [
+      [fn("SUM", col("quantity")), "totalQuantity"],
+      [fn("SUM", col("value")), "totalValue"],
+      [fn("SUM", col("batch_count")), "totalBatches"],
+    ];
+
+    let attrs, groupArr, orderArr;
+
     if (dimension === "month") {
-      groupField = "yearMonth";
-    } else if (dimension === "quarter") {
-      groupField = [
-        fn("SUBSTR", col("yearMonth"), 1, 4),
-        fn("((CAST(SUBSTR(col('yearMonth'), 6, 2) AS INTEGER) - 1) / 3 + 1)"),
-      ];
+      attrs = ["yearMonth", ...baseAttrs];
+      groupArr = ["yearMonth"];
+      orderArr = [["yearMonth", "ASC"]];
     } else if (dimension === "year") {
-      groupField = fn("SUBSTR", col("yearMonth"), 1, 4);
+      const yearExpr = sequelize.literal(
+        "SUBSTR(`ImportRecord`.`year_month`, 1, 4)",
+      );
+      attrs = [
+        [yearExpr, "year"],
+        ...baseAttrs,
+      ];
+      groupArr = [yearExpr];
+      orderArr = [[yearExpr, "ASC"]];
+    } else if (dimension === "quarter") {
+      const yearExpr = sequelize.literal(
+        "SUBSTR(`ImportRecord`.`year_month`, 1, 4)",
+      );
+      const qExpr = sequelize.literal(
+        "((CAST(SUBSTR(`ImportRecord`.`year_month`, 6, 2) AS INTEGER) - 1) / 3 + 1)",
+      );
+      attrs = [
+        [yearExpr, "year"],
+        [qExpr, "quarter"],
+        ...baseAttrs,
+      ];
+      groupArr = [yearExpr, qExpr];
+      orderArr = [
+        [yearExpr, "ASC"],
+        [qExpr, "ASC"],
+      ];
     }
 
     const records = await ImportRecord.findAll({
       where: recordWhere,
-      attributes: [
-        dimension === "month"
-          ? "yearMonth"
-          : [fn("SUBSTR", col("yearMonth"), 1, 4), "year"],
-        dimension === "quarter"
-          ? [
-              fn(
-                "((CAST(SUBSTR(col('yearMonth'), 6, 2) AS INTEGER) - 1) / 3 + 1)",
-              ),
-              "quarter",
-            ]
-          : "1",
-        [fn("SUM", col("quantity")), "totalQuantity"],
-        [fn("SUM", col("value")), "totalValue"],
-        [fn("SUM", col("batch_count")), "totalBatches"],
-      ],
+      attributes: attrs,
       include: [categoryInclude],
-      group:
-        dimension === "month"
-          ? ["yearMonth"]
-          : [fn("SUBSTR", col("yearMonth"), 1, 4)],
-      order: dimension === "month" ? [["yearMonth", "ASC"]] : [[1, "ASC"]],
+      group: groupArr,
+      order: orderArr,
+      subQuery: false,
       raw: true,
     });
 
@@ -617,37 +608,20 @@ router.get("/time-series", async (req, res) => {
         totalValue: parseFloat(r.totalValue) || 0,
         totalBatches: parseInt(r.totalBatches) || 0,
       }));
+    } else if (dimension === "year") {
+      result = records.map((r) => ({
+        period: r.year,
+        totalQuantity: parseFloat(r.totalQuantity) || 0,
+        totalValue: parseFloat(r.totalValue) || 0,
+        totalBatches: parseInt(r.totalBatches) || 0,
+      }));
     } else {
-      const aggregated = {};
-      for (const r of records) {
-        const year = r.yearMonth
-          ? r.yearMonth.substring(0, 4)
-          : r.year || Object.values(r)[0];
-        let period;
-        if (dimension === "year") {
-          period = year;
-        } else {
-          const month = parseInt(
-            r.yearMonth ? r.yearMonth.substring(5, 7) : "1",
-          );
-          const quarter = Math.ceil(month / 3);
-          period = `${year}Q${quarter}`;
-        }
-        if (!aggregated[period]) {
-          aggregated[period] = {
-            period,
-            totalQuantity: 0,
-            totalValue: 0,
-            totalBatches: 0,
-          };
-        }
-        aggregated[period].totalQuantity += parseFloat(r.totalQuantity) || 0;
-        aggregated[period].totalValue += parseFloat(r.totalValue) || 0;
-        aggregated[period].totalBatches += parseInt(r.totalBatches) || 0;
-      }
-      result = Object.values(aggregated).sort((a, b) =>
-        a.period.localeCompare(b.period),
-      );
+      result = records.map((r) => ({
+        period: `${r.year}Q${r.quarter}`,
+        totalQuantity: parseFloat(r.totalQuantity) || 0,
+        totalValue: parseFloat(r.totalValue) || 0,
+        totalBatches: parseInt(r.totalBatches) || 0,
+      }));
     }
 
     res.json({
@@ -675,6 +649,7 @@ router.get("/port/:id/ranking", async (req, res) => {
       endMonth,
       topN = 10,
       sortBy = "value",
+      includeSuspended = "false",
     } = req.query;
 
     const port = await Port.findByPk(portId);
@@ -683,14 +658,8 @@ router.get("/port/:id/ranking", async (req, res) => {
     }
 
     const recordWhere = { portId };
-    if (yearMonth) {
-      recordWhere.yearMonth = yearMonth;
-    } else if (startMonth || endMonth) {
-      const ymWhere = {};
-      if (startMonth) ymWhere[Op.gte] = startMonth;
-      if (endMonth) ymWhere[Op.lte] = endMonth;
-      recordWhere.yearMonth = ymWhere;
-    }
+    Object.assign(recordWhere, buildYearMonthWhere({ yearMonth, startMonth, endMonth }));
+    if (recordWhere.yearMonth === undefined) delete recordWhere.yearMonth;
 
     const records = await ImportRecord.findAll({
       where: recordWhere,
@@ -701,18 +670,16 @@ router.get("/port/:id/ranking", async (req, res) => {
         [fn("SUM", col("batch_count")), "totalBatches"],
       ],
       include: [
-        {
-          model: FruitCategory,
-          as: "category",
+        buildCategoryInclude({
+          includeSuspended,
           attributes: ["id", "name", "sourceCountry"],
-          where: { status: "已准入" },
-          required: true,
-        },
+        }),
       ],
       group: ["category_id"],
       order: [
         [fn("SUM", col(sortBy === "value" ? "value" : "quantity")), "DESC"],
       ],
+      subQuery: false,
       limit: parseInt(topN),
       raw: true,
       nest: true,
@@ -801,6 +768,7 @@ router.get("/policy-impact/:id", async (req, res) => {
     }
 
     const afterStartYM = effectiveYM;
+    const { includeSuspended = "false" } = req.query;
 
     const fetchPeriodSum = async (startYM, endYM) => {
       const where = {
@@ -816,7 +784,16 @@ router.get("/policy-impact/:id", async (req, res) => {
           [fn("SUM", col("value")), "totalValue"],
           [fn("SUM", col("batch_count")), "totalBatches"],
           [fn("COUNT", fn("DISTINCT", col("port_id"))), "activePorts"],
-          [fn("COUNT", fn("DISTINCT", col("category_id"))), "activeCategories"],
+          [
+            fn("COUNT", fn("DISTINCT", col("category_id"))),
+            "activeCategories",
+          ],
+        ],
+        include: [
+          buildCategoryInclude({
+            includeSuspended,
+            attributes: [],
+          }),
         ],
         raw: true,
       });
@@ -843,8 +820,15 @@ router.get("/policy-impact/:id", async (req, res) => {
           [fn("SUM", col("quantity")), "totalQuantity"],
           [fn("SUM", col("value")), "totalValue"],
         ],
+        include: [
+          buildCategoryInclude({
+            includeSuspended,
+            attributes: [],
+          }),
+        ],
         group: ["yearMonth"],
         order: [["yearMonth", "ASC"]],
+        subQuery: false,
         raw: true,
       });
       return records.map((r) => ({
@@ -1032,7 +1016,7 @@ router.get("/policy-overview", async (req, res) => {
 router.get("/policy-yoy/:id", async (req, res) => {
   try {
     const policyId = parseInt(req.params.id);
-    const { yearMonth } = req.query;
+    const { yearMonth, includeSuspended = "false" } = req.query;
 
     const policy = await Policy.findByPk(policyId, {
       include: [
@@ -1085,6 +1069,12 @@ router.get("/policy-yoy/:id", async (req, res) => {
           [fn("SUM", col("value")), "val"],
           [fn("SUM", col("batch_count")), "batches"],
         ],
+        include: [
+          buildCategoryInclude({
+            includeSuspended,
+            attributes: [],
+          }),
+        ],
         raw: true,
       });
       return {
@@ -1106,8 +1096,15 @@ router.get("/policy-yoy/:id", async (req, res) => {
           [fn("SUM", col("quantity")), "qty"],
           [fn("SUM", col("value")), "val"],
         ],
+        include: [
+          buildCategoryInclude({
+            includeSuspended,
+            attributes: [],
+          }),
+        ],
         group: ["yearMonth"],
         order: [["yearMonth", "ASC"]],
+        subQuery: false,
         raw: true,
       });
       return records.map((r) => ({
