@@ -1,2 +1,2 @@
-const { ImportRecord } = require("./index");
+const { ImportRecord } = require('./index');
 module.exports = ImportRecord;

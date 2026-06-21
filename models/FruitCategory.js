@@ -1,2 +1,2 @@
-const { FruitCategory } = require("./index");
+const { FruitCategory } = require('./index');
 module.exports = FruitCategory;
