@@ -147,7 +147,9 @@ async function test() {
     );
     console.log(
       "count === expectedTotal?",
-      count === expectedTotal ? "✓ 一致" : `✗ 不一致 count=${count} expected=${expectedTotal}`,
+      count === expectedTotal
+        ? "✓ 一致"
+        : `✗ 不一致 count=${count} expected=${expectedTotal}`,
     );
 
     console.log(
@@ -251,14 +253,11 @@ async function test() {
       include: [
         buildCategoryInclude({ includeSuspended: "false", attributes: [] }),
       ],
-      group: ["yearMonth"],
+      group: [col("ImportRecord.year_month")],
       subQuery: false,
       raw: true,
     });
-    const byCatSum = byCatData.reduce(
-      (a, b) => a + parseFloat(b.v || 0),
-      0,
-    );
+    const byCatSum = byCatData.reduce((a, b) => a + parseFloat(b.v || 0), 0);
     console.log("月份:", ym);
     console.log("  列表SUM(value):", parseFloat(listVal || 0).toFixed(2));
     console.log(
@@ -276,9 +275,7 @@ async function test() {
       byCatSum,
       parseFloat(tsData[0]?.v || 0),
     ];
-    const allSame = vals.every(
-      (v) => Math.abs(v - vals[0]) < 0.01,
-    );
+    const allSame = vals.every((v) => Math.abs(v - vals[0]) < 0.01);
     console.log("  四个口径一致?", allSame ? "✓ 完全一致" : "✗ 有差异", vals);
 
     console.log("\n========== F. includeSuspended=true vs false ==========");

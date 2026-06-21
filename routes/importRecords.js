@@ -1,13 +1,26 @@
 const express = require("express");
 const router = express.Router();
+const sequelize = require("../config/database");
+const { Op } = require("sequelize");
+
 const ImportRecord = require("../models/ImportRecord");
 const ImportRecordPolicy = require("../models/ImportRecordPolicy");
 const Port = require("../models/Port");
 const FruitCategory = require("../models/FruitCategory");
 const Policy = require("../models/Policy");
-const sequelize = require("../config/database");
-const { Op } = require("sequelize");
-const { buildCategoryInclude } = require("../utils/queryFilters");
+
+const {
+  ERROR_MESSAGES,
+  buildQueryCriteria,
+  buildPagination,
+  buildPortInclude,
+  buildPolicyInclude,
+  enrichRecordWithMonthStatus,
+  successResponse,
+  handleRouteError,
+  createError,
+} = require("../utils/recordQuery");
+
 const { getStatusAtYearMonth } = require("../utils/categoryStatus");
 
 async function matchPoliciesForRecord(portId, categoryId, yearMonth) {
@@ -85,98 +98,52 @@ router.get("/", async (req, res) => {
       pageSize = 20,
     } = req.query;
 
-    const where = {};
-    if (portId) where.portId = portId;
-    if (categoryId) where.categoryId = categoryId;
-
-    if (yearMonth) {
-      where.yearMonth = yearMonth;
-    } else if (startMonth || endMonth) {
-      const ymWhere = {};
-      if (startMonth) ymWhere[Op.gte] = startMonth;
-      if (endMonth) ymWhere[Op.lte] = endMonth;
-      where.yearMonth = ymWhere;
-    }
-
-    if (policyId) {
-      const hitRecordIds = await ImportRecordPolicy.findAll({
-        where: { policyId },
-        attributes: ["importRecordId"],
-      });
-      const ids = hitRecordIds.map((r) => r.importRecordId);
-      where.id = { [Op.in]: ids.length > 0 ? ids : [-1] };
-    }
-
-    const offset = (parseInt(page) - 1) * parseInt(pageSize);
-    const limit = parseInt(pageSize);
-
-    const categoryInclude = buildCategoryInclude({
-      includeSuspended,
+    const criteria = await buildQueryCriteria({
+      portId,
+      categoryId,
+      yearMonth,
+      startMonth,
+      endMonth,
       sourceCountry,
-      attributes: ["id", "name", "sourceCountry", "status", "suspensionDate"],
+      includeSuspended,
+      policyId,
     });
 
-    const portInclude = {
-      model: Port,
-      as: "port",
-      attributes: ["id", "name", "type"],
-    };
+    const pagination = buildPagination({ page, pageSize });
 
-    const includeArr = [portInclude, categoryInclude];
+    const includeArr = [
+      buildPortInclude(["id", "name", "type"]),
+      criteria.categoryInclude,
+    ];
+
     if (includePolicies === "true") {
-      includeArr.push({
-        model: Policy,
-        as: "matchedPolicies",
-        attributes: [
-          "id",
-          "name",
-          "type",
-          "status",
-          "effectiveDate",
-          "expiryDate",
-        ],
-        through: { attributes: ["matchedAt"] },
-      });
+      includeArr.push(buildPolicyInclude());
     }
 
     const { count, rows } = await ImportRecord.findAndCountAll({
-      where,
+      where: criteria.where,
       include: includeArr,
       subQuery: false,
-      offset,
-      limit,
+      offset: pagination.offset,
+      limit: pagination.limit,
       order: [
         ["yearMonth", "DESC"],
         ["portId", "ASC"],
       ],
     });
 
-    const records = await Promise.all(
-      rows.map(async (r) => {
-        const json = r.toJSON();
-        if (json.category) {
-          const statusAtMonth = await getStatusAtYearMonth(
-            json.categoryId,
-            json.yearMonth,
-          );
-          json.category.statusAtMonth = statusAtMonth;
-        }
-        return json;
-      }),
-    );
+    const records = await Promise.all(rows.map(enrichRecordWithMonthStatus));
 
-    res.json({
-      code: 0,
-      message: "success",
-      data: {
+    res.json(
+      successResponse({
         list: records,
         total: count,
-        page: parseInt(page),
-        pageSize: parseInt(pageSize),
-      },
-    });
+        page: pagination.page,
+        pageSize: pagination.pageSize,
+      }),
+    );
   } catch (error) {
-    res.status(500).json({ code: 1, message: error.message });
+    handleRouteError(res, error);
   }
 });
 
@@ -201,22 +168,16 @@ router.get("/:id", async (req, res) => {
         },
       ],
     });
+
     if (!record) {
-      return res.status(404).json({ code: 1, message: "记录不存在" });
+      throw createError(ERROR_MESSAGES.RECORD_NOT_FOUND, 404);
     }
 
-    const json = record.toJSON();
-    if (json.category) {
-      const statusAtMonth = await getStatusAtYearMonth(
-        json.categoryId,
-        json.yearMonth,
-      );
-      json.category.statusAtMonth = statusAtMonth;
-    }
+    const result = await enrichRecordWithMonthStatus(record);
 
-    res.json({ code: 0, message: "success", data: json });
+    res.json(successResponse(result));
   } catch (error) {
-    res.status(500).json({ code: 1, message: error.message });
+    handleRouteError(res, error);
   }
 });
 
@@ -233,49 +194,41 @@ router.post("/", async (req, res) => {
     } = req.body;
 
     if (!portId || !categoryId || !yearMonth) {
-      return res
-        .status(400)
-        .json({ code: 1, message: "口岸、品类、年月为必填项" });
+      throw createError(ERROR_MESSAGES.REQUIRED_FIELDS);
     }
 
     if (!/^\d{4}-\d{2}$/.test(yearMonth)) {
-      return res.status(400).json({ code: 1, message: "年月格式应为YYYY-MM" });
+      throw createError(ERROR_MESSAGES.INVALID_YEAR_MONTH);
     }
 
     const port = await Port.findByPk(portId);
     if (!port) {
-      return res.status(400).json({ code: 1, message: "指定的口岸不存在" });
+      throw createError(ERROR_MESSAGES.PORT_NOT_FOUND);
     }
 
     const category = await FruitCategory.findByPk(categoryId);
     if (!category) {
-      return res.status(400).json({ code: 1, message: "指定的品类不存在" });
+      throw createError(ERROR_MESSAGES.CATEGORY_NOT_FOUND);
     }
 
     const statusAtMonth = await getStatusAtYearMonth(categoryId, yearMonth);
     if (!statusAtMonth || statusAtMonth.status !== "已准入") {
       const statusName = statusAtMonth ? statusAtMonth.status : "未知";
-      return res.status(400).json({
-        code: 1,
-        message: `该品类在 ${yearMonth} 时状态为"${statusName}"，不可记录该月份进口数据`,
-      });
+      throw createError(
+        `该品类在 ${yearMonth} 时状态为"${statusName}"，不可记录该月份进口数据`,
+      );
     }
 
     const applicablePortIds = category.applicablePortIds || [];
     if (!applicablePortIds.includes(parseInt(portId))) {
-      return res
-        .status(400)
-        .json({ code: 1, message: "该品类不适用于指定口岸" });
+      throw createError("该品类不适用于指定口岸");
     }
 
     const existing = await ImportRecord.findOne({
       where: { portId, categoryId, yearMonth },
     });
     if (existing) {
-      return res.status(400).json({
-        code: 1,
-        message: "该口岸该品类该月份已有记录，请使用更新接口",
-      });
+      throw createError("该口岸该品类该月份已有记录，请使用更新接口");
     }
 
     const record = await ImportRecord.create({
@@ -312,16 +265,17 @@ router.post("/", async (req, res) => {
       ],
     });
 
-    res.json({
-      code: 0,
-      message: "创建成功",
-      data: {
-        ...result.toJSON(),
-        _matchedPolicyCount: matchedPolicies.length,
-      },
-    });
+    res.json(
+      successResponse(
+        {
+          ...result.toJSON(),
+          _matchedPolicyCount: matchedPolicies.length,
+        },
+        "创建成功",
+      ),
+    );
   } catch (error) {
-    res.status(500).json({ code: 1, message: error.message });
+    handleRouteError(res, error);
   }
 });
 
@@ -329,7 +283,7 @@ router.put("/:id", async (req, res) => {
   try {
     const record = await ImportRecord.findByPk(req.params.id);
     if (!record) {
-      return res.status(404).json({ code: 1, message: "记录不存在" });
+      throw createError(ERROR_MESSAGES.RECORD_NOT_FOUND, 404);
     }
 
     const { quantity, value, batchCount, remarks } = req.body;
@@ -341,9 +295,9 @@ router.put("/:id", async (req, res) => {
     if (remarks !== undefined) updateData.remarks = remarks;
 
     await record.update(updateData);
-    res.json({ code: 0, message: "更新成功", data: record.toJSON() });
+    res.json(successResponse(record.toJSON(), "更新成功"));
   } catch (error) {
-    res.status(500).json({ code: 1, message: error.message });
+    handleRouteError(res, error);
   }
 });
 
@@ -351,14 +305,14 @@ router.delete("/:id", async (req, res) => {
   try {
     const record = await ImportRecord.findByPk(req.params.id);
     if (!record) {
-      return res.status(404).json({ code: 1, message: "记录不存在" });
+      throw createError(ERROR_MESSAGES.RECORD_NOT_FOUND, 404);
     }
 
     await ImportRecordPolicy.destroy({ where: { importRecordId: record.id } });
     await record.destroy();
-    res.json({ code: 0, message: "删除成功" });
+    res.json(successResponse(null, "删除成功"));
   } catch (error) {
-    res.status(500).json({ code: 1, message: error.message });
+    handleRouteError(res, error);
   }
 });
 
@@ -366,7 +320,7 @@ router.post("/batch", async (req, res) => {
   try {
     const { records } = req.body;
     if (!Array.isArray(records) || records.length === 0) {
-      return res.status(400).json({ code: 1, message: "请提供记录数组" });
+      throw createError("请提供记录数组");
     }
 
     const created = [];
@@ -376,13 +330,13 @@ router.post("/batch", async (req, res) => {
       const rec = records[i];
       try {
         if (!rec.portId || !rec.categoryId || !rec.yearMonth) {
-          errors.push({ index: i, message: "口岸、品类、年月为必填项" });
+          errors.push({ index: i, message: ERROR_MESSAGES.REQUIRED_FIELDS });
           continue;
         }
 
         const category = await FruitCategory.findByPk(rec.categoryId);
         if (!category) {
-          errors.push({ index: i, message: "品类不存在" });
+          errors.push({ index: i, message: ERROR_MESSAGES.CATEGORY_NOT_FOUND });
           continue;
         }
 
@@ -456,7 +410,7 @@ router.post("/batch", async (req, res) => {
       },
     });
   } catch (error) {
-    res.status(500).json({ code: 1, message: error.message });
+    handleRouteError(res, error);
   }
 });
 

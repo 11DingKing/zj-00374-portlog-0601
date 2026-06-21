@@ -1,60 +1,44 @@
 const express = require("express");
 const router = express.Router();
-const ImportRecord = require("../models/ImportRecord");
-const Port = require("../models/Port");
-const FruitCategory = require("../models/FruitCategory");
 const sequelize = require("../config/database");
 const { Op, col, fn } = require("sequelize");
 
+const ImportRecord = require("../models/ImportRecord");
+const Port = require("../models/Port");
+const FruitCategory = require("../models/FruitCategory");
 const Policy = require("../models/Policy");
-const PolicyPort = require("../models/PolicyPort");
-const PolicyCategory = require("../models/PolicyCategory");
 const ImportRecordPolicy = require("../models/ImportRecordPolicy");
 
-const { buildCategoryInclude } = require("../utils/queryFilters");
+const {
+  ERROR_MESSAGES,
+  FIELD_NAMES,
+  normalizeMonthRange,
+  buildMonthBetween,
+  buildCategoryInclude,
+  buildPortInclude,
+  buildQueryCriteria,
+  buildAggregationAttributes,
+  parseRawAggregation,
+  successResponse,
+  handleRouteError,
+  createError,
+  getYearFromYM,
+  subtractYear,
+  calcYoY,
+} = require("../utils/recordQuery");
+
 const { getStatusAtDate } = require("../utils/categoryStatus");
-
-function getYearFromYM(ym) {
-  return parseInt(ym.substring(0, 4));
-}
-
-function subtractYear(ym, years = 1) {
-  const year = parseInt(ym.substring(0, 4)) - years;
-  const month = ym.substring(5, 7);
-  return `${year}-${month}`;
-}
-
-function calcYoY(curr, last) {
-  if (last === 0) return curr > 0 ? null : 0;
-  return parseFloat((((curr - last) / last) * 100).toFixed(2));
-}
-
-function buildYearMonthWhere({ yearMonth, startMonth, endMonth }) {
-  const where = {};
-  if (yearMonth) {
-    where.yearMonth = yearMonth;
-  } else if (startMonth || endMonth) {
-    const ymWhere = {};
-    if (startMonth) ymWhere[Op.gte] = startMonth;
-    if (endMonth) ymWhere[Op.lte] = endMonth;
-    where.yearMonth = ymWhere;
-  }
-  return where;
-}
 
 router.get("/overview", async (req, res) => {
   try {
-    const {
-      yearMonth,
-      startMonth,
-      endMonth,
-      includeSuspended = "false",
-    } = req.query;
+    const { yearMonth, startMonth, endMonth, includeSuspended = "false" } =
+      req.query;
 
-    const recordWhere = buildYearMonthWhere({
+    const criteria = await buildQueryCriteria({
       yearMonth,
       startMonth,
       endMonth,
+      includeSuspended,
     });
 
     const [portCount, categoryStats, importStats] = await Promise.all([
@@ -64,18 +48,26 @@ router.get("/overview", async (req, res) => {
         group: ["status"],
       }),
       ImportRecord.findAll({
-        where: recordWhere,
+        where: criteria.where,
         attributes: [
-          [fn("SUM", col("quantity")), "totalQuantity"],
-          [fn("SUM", col("value")), "totalValue"],
-          [fn("SUM", col("batch_count")), "totalBatches"],
-          [fn("COUNT", fn("DISTINCT", col("port_id"))), "activePorts"],
-          [fn("COUNT", fn("DISTINCT", col("category_id"))), "activeCategories"],
+          ...buildAggregationAttributes([
+            [
+              fn("COUNT", fn("DISTINCT", col("port_id"))),
+              FIELD_NAMES.ACTIVE_PORTS,
+            ],
+            [
+              fn("COUNT", fn("DISTINCT", col("category_id"))),
+              FIELD_NAMES.ACTIVE_CATEGORIES,
+            ],
+          ]),
         ],
         include: [
           buildCategoryInclude({
             includeSuspended,
             attributes: [],
+            yearMonth: criteria.monthRange.isSingleMonth
+              ? criteria.monthRange.yearMonth
+              : null,
           }),
         ],
         raw: true,
@@ -88,30 +80,34 @@ router.get("/overview", async (req, res) => {
     }
 
     const stats = importStats[0] || {};
+    const parsed = parseRawAggregation(stats);
 
-    res.json({
-      code: 0,
-      message: "success",
-      data: {
-        period: { yearMonth, startMonth, endMonth },
+    res.json(
+      successResponse({
+        period: {
+          yearMonth,
+          startMonth,
+          endMonth,
+        },
         ports: {
           total: portCount,
-          activeInPeriod: parseInt(stats.activePorts) || 0,
+          activeInPeriod: parseInt(stats[FIELD_NAMES.ACTIVE_PORTS]) || 0,
         },
         categories: {
           total: Object.values(statusBreakdown).reduce((a, b) => a + b, 0),
           byStatus: statusBreakdown,
-          activeInPeriod: parseInt(stats.activeCategories) || 0,
+          activeInPeriod:
+            parseInt(stats[FIELD_NAMES.ACTIVE_CATEGORIES]) || 0,
         },
         imports: {
-          totalQuantity: parseFloat(stats.totalQuantity) || 0,
-          totalValue: parseFloat(stats.totalValue) || 0,
-          totalBatches: parseInt(stats.totalBatches) || 0,
+          totalQuantity: parsed.totalQuantity,
+          totalValue: parsed.totalValue,
+          totalBatches: parsed.totalBatches,
         },
-      },
-    });
+      }),
+    );
   } catch (error) {
-    res.status(500).json({ code: 1, message: error.message });
+    handleRouteError(res, error);
   }
 });
 
@@ -126,35 +122,38 @@ router.get("/by-port", async (req, res) => {
       includeSuspended = "false",
     } = req.query;
 
-    const recordWhere = buildYearMonthWhere({
+    const criteria = await buildQueryCriteria({
+      portId,
       yearMonth,
       startMonth,
       endMonth,
+      sourceCountry,
+      includeSuspended,
     });
-    if (portId) recordWhere.portId = portId;
 
     const categoryInclude = buildCategoryInclude({
       includeSuspended,
       sourceCountry,
+      yearMonth: criteria.monthRange.isSingleMonth
+        ? criteria.monthRange.yearMonth
+        : null,
       attributes: ["id", "name", "sourceCountry", "status"],
     });
 
     const records = await ImportRecord.findAll({
-      where: recordWhere,
+      where: criteria.where,
       attributes: [
         "portId",
-        [fn("SUM", col("quantity")), "totalQuantity"],
-        [fn("SUM", col("value")), "totalValue"],
-        [fn("SUM", col("batch_count")), "totalBatches"],
-        [fn("COUNT", fn("DISTINCT", col("category_id"))), "categoryCount"],
+        ...buildAggregationAttributes([
+          [
+            fn("COUNT", fn("DISTINCT", col("category_id"))),
+            FIELD_NAMES.CATEGORY_COUNT,
+          ],
+        ]),
       ],
       include: [
         categoryInclude,
-        {
-          model: Port,
-          as: "port",
-          attributes: ["id", "name", "type", "location"],
-        },
+        buildPortInclude(["id", "name", "type", "location"]),
       ],
       group: ["port_id"],
       order: [[fn("SUM", col("value")), "DESC"]],
@@ -163,25 +162,26 @@ router.get("/by-port", async (req, res) => {
       nest: true,
     });
 
-    const result = records.map((r) => ({
-      port: r.port,
-      categoryCount: parseInt(r.categoryCount) || 0,
-      totalQuantity: parseFloat(r.totalQuantity) || 0,
-      totalValue: parseFloat(r.totalValue) || 0,
-      totalBatches: parseInt(r.totalBatches) || 0,
-    }));
+    const result = records.map((r) => {
+      const parsed = parseRawAggregation(r);
+      return {
+        port: r.port,
+        categoryCount: parseInt(r[FIELD_NAMES.CATEGORY_COUNT]) || 0,
+        totalQuantity: parsed.totalQuantity,
+        totalValue: parsed.totalValue,
+        totalBatches: parsed.totalBatches,
+      };
+    });
 
-    res.json({
-      code: 0,
-      message: "success",
-      data: {
+    res.json(
+      successResponse({
         period: { yearMonth, startMonth, endMonth, sourceCountry },
         list: result,
         total: result.length,
-      },
-    });
+      }),
+    );
   } catch (error) {
-    res.status(500).json({ code: 1, message: error.message });
+    handleRouteError(res, error);
   }
 });
 
@@ -198,38 +198,41 @@ router.get("/by-category", async (req, res) => {
       includeSuspended = "false",
     } = req.query;
 
-    const recordWhere = buildYearMonthWhere({
+    const criteria = await buildQueryCriteria({
+      portId,
       yearMonth,
       startMonth,
       endMonth,
+      sourceCountry,
+      includeSuspended,
     });
-    if (portId) recordWhere.portId = portId;
 
     const categoryAttrs = ["id", "name", "sourceCountry", "firstApprovalDate"];
+    const extraWhere = {};
+    if (categoryId) extraWhere.id = categoryId;
+    if (name) extraWhere.name = { [Op.like]: `%${name}%` };
+
     const categoryInclude = buildCategoryInclude({
       includeSuspended,
       sourceCountry,
+      yearMonth: criteria.monthRange.isSingleMonth
+        ? criteria.monthRange.yearMonth
+        : null,
       attributes: categoryAttrs,
+      extraWhere: Object.keys(extraWhere).length > 0 ? extraWhere : null,
+      required: categoryId || name ? true : null,
     });
-    if (categoryId) {
-      categoryInclude.where = categoryInclude.where || {};
-      categoryInclude.where.id = categoryId;
-      categoryInclude.required = true;
-    }
-    if (name) {
-      categoryInclude.where = categoryInclude.where || {};
-      categoryInclude.where.name = { [Op.like]: `%${name}%` };
-      categoryInclude.required = true;
-    }
 
     const records = await ImportRecord.findAll({
-      where: recordWhere,
+      where: criteria.where,
       attributes: [
         "categoryId",
-        [fn("SUM", col("quantity")), "totalQuantity"],
-        [fn("SUM", col("value")), "totalValue"],
-        [fn("SUM", col("batch_count")), "totalBatches"],
-        [fn("COUNT", fn("DISTINCT", col("port_id"))), "portCount"],
+        ...buildAggregationAttributes([
+          [
+            fn("COUNT", fn("DISTINCT", col("port_id"))),
+            FIELD_NAMES.PORT_COUNT,
+          ],
+        ]),
       ],
       include: [categoryInclude],
       group: ["category_id"],
@@ -239,25 +242,26 @@ router.get("/by-category", async (req, res) => {
       nest: true,
     });
 
-    const result = records.map((r) => ({
-      category: r.category,
-      portCount: parseInt(r.portCount) || 0,
-      totalQuantity: parseFloat(r.totalQuantity) || 0,
-      totalValue: parseFloat(r.totalValue) || 0,
-      totalBatches: parseInt(r.totalBatches) || 0,
-    }));
+    const result = records.map((r) => {
+      const parsed = parseRawAggregation(r);
+      return {
+        category: r.category,
+        portCount: parseInt(r[FIELD_NAMES.PORT_COUNT]) || 0,
+        totalQuantity: parsed.totalQuantity,
+        totalValue: parsed.totalValue,
+        totalBatches: parsed.totalBatches,
+      };
+    });
 
-    res.json({
-      code: 0,
-      message: "success",
-      data: {
+    res.json(
+      successResponse({
         period: { yearMonth, startMonth, endMonth, portId },
         list: result,
         total: result.length,
-      },
-    });
+      }),
+    );
   } catch (error) {
-    res.status(500).json({ code: 1, message: error.message });
+    handleRouteError(res, error);
   }
 });
 
@@ -271,25 +275,34 @@ router.get("/by-country", async (req, res) => {
       includeSuspended = "false",
     } = req.query;
 
-    const recordWhere = buildYearMonthWhere({
+    const criteria = await buildQueryCriteria({
+      portId,
       yearMonth,
       startMonth,
       endMonth,
+      includeSuspended,
     });
-    if (portId) recordWhere.portId = portId;
 
     const records = await ImportRecord.findAll({
-      where: recordWhere,
+      where: criteria.where,
       attributes: [
-        [fn("SUM", col("quantity")), "totalQuantity"],
-        [fn("SUM", col("value")), "totalValue"],
-        [fn("SUM", col("batch_count")), "totalBatches"],
-        [fn("COUNT", fn("DISTINCT", col("category_id"))), "categoryCount"],
-        [fn("COUNT", fn("DISTINCT", col("port_id"))), "portCount"],
+        ...buildAggregationAttributes([
+          [
+            fn("COUNT", fn("DISTINCT", col("category_id"))),
+            FIELD_NAMES.CATEGORY_COUNT,
+          ],
+          [
+            fn("COUNT", fn("DISTINCT", col("port_id"))),
+            FIELD_NAMES.PORT_COUNT,
+          ],
+        ]),
       ],
       include: [
         buildCategoryInclude({
           includeSuspended,
+          yearMonth: criteria.monthRange.isSingleMonth
+            ? criteria.monthRange.yearMonth
+            : null,
           attributes: ["sourceCountry"],
         }),
       ],
@@ -300,26 +313,27 @@ router.get("/by-country", async (req, res) => {
       nest: true,
     });
 
-    const result = records.map((r) => ({
-      sourceCountry: r.category.sourceCountry,
-      categoryCount: parseInt(r.categoryCount) || 0,
-      portCount: parseInt(r.portCount) || 0,
-      totalQuantity: parseFloat(r.totalQuantity) || 0,
-      totalValue: parseFloat(r.totalValue) || 0,
-      totalBatches: parseInt(r.totalBatches) || 0,
-    }));
+    const result = records.map((r) => {
+      const parsed = parseRawAggregation(r);
+      return {
+        sourceCountry: r.category.sourceCountry,
+        categoryCount: parseInt(r[FIELD_NAMES.CATEGORY_COUNT]) || 0,
+        portCount: parseInt(r[FIELD_NAMES.PORT_COUNT]) || 0,
+        totalQuantity: parsed.totalQuantity,
+        totalValue: parsed.totalValue,
+        totalBatches: parsed.totalBatches,
+      };
+    });
 
-    res.json({
-      code: 0,
-      message: "success",
-      data: {
+    res.json(
+      successResponse({
         period: { yearMonth, startMonth, endMonth, portId },
         list: result,
         total: result.length,
-      },
-    });
+      }),
+    );
   } catch (error) {
-    res.status(500).json({ code: 1, message: error.message });
+    handleRouteError(res, error);
   }
 });
 
@@ -328,7 +342,7 @@ router.get("/port/:id/approved-categories", async (req, res) => {
     const portId = parseInt(req.params.id);
     const port = await Port.findByPk(portId);
     if (!port) {
-      return res.status(404).json({ code: 1, message: "口岸不存在" });
+      throw createError(ERROR_MESSAGES.PORT_NOT_FOUND, 404);
     }
 
     const allCategories = await FruitCategory.findAll();
@@ -349,10 +363,8 @@ router.get("/port/:id/approved-categories", async (req, res) => {
 
     const countries = new Set(approved.map((c) => c.sourceCountry));
 
-    res.json({
-      code: 0,
-      message: "success",
-      data: {
+    res.json(
+      successResponse({
         port: port.toJSON(),
         summary: {
           totalApplicable: approved.length + pending.length + suspended.length,
@@ -379,10 +391,10 @@ router.get("/port/:id/approved-categories", async (req, res) => {
           suspensionDate: c.suspensionDate,
           suspensionReason: c.suspensionReason,
         })),
-      },
-    });
+      }),
+    );
   } catch (error) {
-    res.status(500).json({ code: 1, message: error.message });
+    handleRouteError(res, error);
   }
 });
 
@@ -392,14 +404,12 @@ router.get("/category/:id/yoy", async (req, res) => {
     const { yearMonth, portId, includeSuspended = "false" } = req.query;
 
     if (!yearMonth || !/^\d{4}-\d{2}$/.test(yearMonth)) {
-      return res
-        .status(400)
-        .json({ code: 1, message: "请提供有效的yearMonth参数（YYYY-MM格式）" });
+      throw createError(ERROR_MESSAGES.MISSING_YEAR_MONTH);
     }
 
     const category = await FruitCategory.findByPk(categoryId);
     if (!category) {
-      return res.status(404).json({ code: 1, message: "品类不存在" });
+      throw createError(ERROR_MESSAGES.CATEGORY_NOT_FOUND, 404);
     }
 
     const currentYM = yearMonth;
@@ -416,7 +426,7 @@ router.get("/category/:id/yoy", async (req, res) => {
     const buildWhere = (start, end) => {
       const w = {
         categoryId,
-        yearMonth: { [Op.between]: [start, end] },
+        yearMonth: buildMonthBetween(start, end),
       };
       if (portId) w.portId = portId;
       return w;
@@ -426,8 +436,8 @@ router.get("/category/:id/yoy", async (req, res) => {
       const result = await ImportRecord.findAll({
         where,
         attributes: [
-          [fn("SUM", col("quantity")), "qty"],
-          [fn("SUM", col("value")), "val"],
+          [fn("SUM", col("quantity")), FIELD_NAMES.QUANTITY],
+          [fn("SUM", col("value")), FIELD_NAMES.VALUE],
         ],
         include: [
           buildCategoryInclude({
@@ -438,15 +448,15 @@ router.get("/category/:id/yoy", async (req, res) => {
         raw: true,
       });
       return {
-        quantity: parseFloat(result[0]?.qty) || 0,
-        value: parseFloat(result[0]?.val) || 0,
+        quantity: parseFloat(result[0]?.[FIELD_NAMES.QUANTITY]) || 0,
+        value: parseFloat(result[0]?.[FIELD_NAMES.VALUE]) || 0,
       };
     };
 
     const fetchMonthly = async (start, end) => {
       const w = {
         categoryId,
-        yearMonth: { [Op.between]: [start, end] },
+        yearMonth: buildMonthBetween(start, end),
       };
       if (portId) w.portId = portId;
 
@@ -454,8 +464,8 @@ router.get("/category/:id/yoy", async (req, res) => {
         where: w,
         attributes: [
           "yearMonth",
-          [fn("SUM", col("quantity")), "qty"],
-          [fn("SUM", col("value")), "val"],
+          [fn("SUM", col("quantity")), FIELD_NAMES.QUANTITY],
+          [fn("SUM", col("value")), FIELD_NAMES.VALUE],
         ],
         include: [
           buildCategoryInclude({
@@ -470,8 +480,8 @@ router.get("/category/:id/yoy", async (req, res) => {
       });
       return records.map((r) => ({
         yearMonth: r.yearMonth,
-        quantity: parseFloat(r.qty) || 0,
-        value: parseFloat(r.val) || 0,
+        quantity: parseFloat(r[FIELD_NAMES.QUANTITY]) || 0,
+        value: parseFloat(r[FIELD_NAMES.VALUE]) || 0,
       }));
     };
 
@@ -499,10 +509,8 @@ router.get("/category/:id/yoy", async (req, res) => {
       fetchMonthly(lastYearStart, lastYearMonthEnd),
     ]);
 
-    res.json({
-      code: 0,
-      message: "success",
-      data: {
+    res.json(
+      successResponse({
         category: {
           id: category.id,
           name: category.name,
@@ -530,10 +538,10 @@ router.get("/category/:id/yoy", async (req, res) => {
           currentYear: currentMonthly,
           lastYear: lastYearMonthly,
         },
-      },
-    });
+      }),
+    );
   } catch (error) {
-    res.status(500).json({ code: 1, message: error.message });
+    handleRouteError(res, error);
   }
 });
 
@@ -550,13 +558,13 @@ router.get("/time-series", async (req, res) => {
     } = req.query;
 
     if (!startMonth || !endMonth) {
-      return res
-        .status(400)
-        .json({ code: 1, message: "请提供startMonth和endMonth参数" });
+      throw createError(ERROR_MESSAGES.MISSING_MONTH_RANGE);
     }
 
+    const monthRange = normalizeMonthRange({ startMonth, endMonth });
+
     const recordWhere = {
-      yearMonth: { [Op.between]: [startMonth, endMonth] },
+      yearMonth: monthRange.where.yearMonth,
     };
     if (portId) recordWhere.portId = portId;
     if (categoryId) recordWhere.categoryId = categoryId;
@@ -567,11 +575,7 @@ router.get("/time-series", async (req, res) => {
       attributes: ["sourceCountry"],
     });
 
-    const baseAttrs = [
-      [fn("SUM", col("quantity")), "totalQuantity"],
-      [fn("SUM", col("value")), "totalValue"],
-      [fn("SUM", col("batch_count")), "totalBatches"],
-    ];
+    const baseAttrs = buildAggregationAttributes();
 
     let attrs, groupArr, orderArr;
 
@@ -613,41 +617,48 @@ router.get("/time-series", async (req, res) => {
 
     let result;
     if (dimension === "month") {
-      result = records.map((r) => ({
-        period: r.yearMonth,
-        totalQuantity: parseFloat(r.totalQuantity) || 0,
-        totalValue: parseFloat(r.totalValue) || 0,
-        totalBatches: parseInt(r.totalBatches) || 0,
-      }));
+      result = records.map((r) => {
+        const parsed = parseRawAggregation(r);
+        return {
+          period: r.yearMonth,
+          totalQuantity: parsed.totalQuantity,
+          totalValue: parsed.totalValue,
+          totalBatches: parsed.totalBatches,
+        };
+      });
     } else if (dimension === "year") {
-      result = records.map((r) => ({
-        period: r.year,
-        totalQuantity: parseFloat(r.totalQuantity) || 0,
-        totalValue: parseFloat(r.totalValue) || 0,
-        totalBatches: parseInt(r.totalBatches) || 0,
-      }));
+      result = records.map((r) => {
+        const parsed = parseRawAggregation(r);
+        return {
+          period: r.year,
+          totalQuantity: parsed.totalQuantity,
+          totalValue: parsed.totalValue,
+          totalBatches: parsed.totalBatches,
+        };
+      });
     } else {
-      result = records.map((r) => ({
-        period: `${r.year}Q${r.quarter}`,
-        totalQuantity: parseFloat(r.totalQuantity) || 0,
-        totalValue: parseFloat(r.totalValue) || 0,
-        totalBatches: parseInt(r.totalBatches) || 0,
-      }));
+      result = records.map((r) => {
+        const parsed = parseRawAggregation(r);
+        return {
+          period: `${r.year}Q${r.quarter}`,
+          totalQuantity: parsed.totalQuantity,
+          totalValue: parsed.totalValue,
+          totalBatches: parsed.totalBatches,
+        };
+      });
     }
 
-    res.json({
-      code: 0,
-      message: "success",
-      data: {
+    res.json(
+      successResponse({
         dimension,
         filters: { portId, categoryId, sourceCountry },
         period: { startMonth, endMonth },
         list: result,
         total: result.length,
-      },
-    });
+      }),
+    );
   } catch (error) {
-    res.status(500).json({ code: 1, message: error.message });
+    handleRouteError(res, error);
   }
 });
 
@@ -665,33 +676,35 @@ router.get("/port/:id/ranking", async (req, res) => {
 
     const port = await Port.findByPk(portId);
     if (!port) {
-      return res.status(404).json({ code: 1, message: "口岸不存在" });
+      throw createError(ERROR_MESSAGES.PORT_NOT_FOUND, 404);
     }
 
-    const recordWhere = { portId };
-    Object.assign(
-      recordWhere,
-      buildYearMonthWhere({ yearMonth, startMonth, endMonth }),
-    );
-    if (recordWhere.yearMonth === undefined) delete recordWhere.yearMonth;
+    const criteria = await buildQueryCriteria({
+      portId,
+      yearMonth,
+      startMonth,
+      endMonth,
+      includeSuspended,
+    });
 
     const records = await ImportRecord.findAll({
-      where: recordWhere,
-      attributes: [
-        "categoryId",
-        [fn("SUM", col("quantity")), "totalQuantity"],
-        [fn("SUM", col("value")), "totalValue"],
-        [fn("SUM", col("batch_count")), "totalBatches"],
-      ],
+      where: criteria.where,
+      attributes: ["categoryId", ...buildAggregationAttributes()],
       include: [
         buildCategoryInclude({
           includeSuspended,
+          yearMonth: criteria.monthRange.isSingleMonth
+            ? criteria.monthRange.yearMonth
+            : null,
           attributes: ["id", "name", "sourceCountry"],
         }),
       ],
       group: ["category_id"],
       order: [
-        [fn("SUM", col(sortBy === "value" ? "value" : "quantity")), "DESC"],
+        [
+          fn("SUM", col(sortBy === "value" ? "value" : "quantity")),
+          "DESC",
+        ],
       ],
       subQuery: false,
       limit: parseInt(topN),
@@ -700,27 +713,28 @@ router.get("/port/:id/ranking", async (req, res) => {
     });
 
     let rank = 1;
-    const result = records.map((r) => ({
-      rank: rank++,
-      category: r.category,
-      totalQuantity: parseFloat(r.totalQuantity) || 0,
-      totalValue: parseFloat(r.totalValue) || 0,
-      totalBatches: parseInt(r.totalBatches) || 0,
-    }));
+    const result = records.map((r) => {
+      const parsed = parseRawAggregation(r);
+      return {
+        rank: rank++,
+        category: r.category,
+        totalQuantity: parsed.totalQuantity,
+        totalValue: parsed.totalValue,
+        totalBatches: parsed.totalBatches,
+      };
+    });
 
-    res.json({
-      code: 0,
-      message: "success",
-      data: {
+    res.json(
+      successResponse({
         port: port.toJSON(),
         period: { yearMonth, startMonth, endMonth },
         sortBy,
         topN: parseInt(topN),
         ranking: result,
-      },
-    });
+      }),
+    );
   } catch (error) {
-    res.status(500).json({ code: 1, message: error.message });
+    handleRouteError(res, error);
   }
 });
 
@@ -744,7 +758,7 @@ router.get("/policy-impact/:id", async (req, res) => {
       ],
     });
     if (!policy) {
-      return res.status(404).json({ code: 1, message: "政策不存在" });
+      throw createError(ERROR_MESSAGES.POLICY_NOT_FOUND, 404);
     }
 
     const effectiveDate = policy.effectiveDate;
@@ -752,24 +766,14 @@ router.get("/policy-impact/:id", async (req, res) => {
     const effectiveYear = parseInt(effectiveYM.substring(0, 4));
     const effectiveMonth = parseInt(effectiveYM.substring(5, 7));
 
-    const beforeStart = `${effectiveYear - 1}-${String(effectiveMonth).padStart(2, "0")}`;
-    const beforeEnd = `${effectiveYear - 1}-12`;
-    if (effectiveMonth > 1) {
-      beforeEnd;
-    }
-    const beforeEndAdj =
-      effectiveMonth > 1
-        ? `${effectiveYear - 1}-${String(effectiveMonth - 1).padStart(2, "0")}`
-        : `${effectiveYear - 1}-12`;
-
-    const portIds = policy.ports.map((p) => p.id);
-    const categoryIds = policy.categories.map((c) => c.id);
-
     const beforeStartYM = `${effectiveYear - 1}-${String(effectiveMonth).padStart(2, "0")}`;
     const beforeEndYM =
       effectiveMonth > 1
         ? `${effectiveYear}-${String(effectiveMonth - 1).padStart(2, "0")}`
         : `${effectiveYear - 1}-12`;
+
+    const portIds = policy.ports.map((p) => p.id);
+    const categoryIds = policy.categories.map((c) => c.id);
 
     let afterEndYM;
     if (policy.expiryDate) {
@@ -786,19 +790,25 @@ router.get("/policy-impact/:id", async (req, res) => {
 
     const fetchPeriodSum = async (startYM, endYM) => {
       const where = {
-        yearMonth: { [Op.between]: [startYM, endYM] },
+        yearMonth: buildMonthBetween(startYM, endYM),
       };
       if (portIds.length > 0) where.portId = { [Op.in]: portIds };
-      if (categoryIds.length > 0) where.categoryId = { [Op.in]: categoryIds };
+      if (categoryIds.length > 0)
+        where.categoryId = { [Op.in]: categoryIds };
 
       const result = await ImportRecord.findAll({
         where,
         attributes: [
-          [fn("SUM", col("quantity")), "totalQuantity"],
-          [fn("SUM", col("value")), "totalValue"],
-          [fn("SUM", col("batch_count")), "totalBatches"],
-          [fn("COUNT", fn("DISTINCT", col("port_id"))), "activePorts"],
-          [fn("COUNT", fn("DISTINCT", col("category_id"))), "activeCategories"],
+          ...buildAggregationAttributes([
+            [
+              fn("COUNT", fn("DISTINCT", col("port_id"))),
+              FIELD_NAMES.ACTIVE_PORTS,
+            ],
+            [
+              fn("COUNT", fn("DISTINCT", col("category_id"))),
+              FIELD_NAMES.ACTIVE_CATEGORIES,
+            ],
+          ]),
         ],
         include: [
           buildCategoryInclude({
@@ -808,29 +818,28 @@ router.get("/policy-impact/:id", async (req, res) => {
         ],
         raw: true,
       });
+      const stats = result[0] || {};
+      const parsed = parseRawAggregation(stats);
       return {
-        totalQuantity: parseFloat(result[0]?.totalQuantity) || 0,
-        totalValue: parseFloat(result[0]?.totalValue) || 0,
-        totalBatches: parseInt(result[0]?.totalBatches) || 0,
-        activePorts: parseInt(result[0]?.activePorts) || 0,
-        activeCategories: parseInt(result[0]?.activeCategories) || 0,
+        totalQuantity: parsed.totalQuantity,
+        totalValue: parsed.totalValue,
+        totalBatches: parsed.totalBatches,
+        activePorts: parseInt(stats[FIELD_NAMES.ACTIVE_PORTS]) || 0,
+        activeCategories: parseInt(stats[FIELD_NAMES.ACTIVE_CATEGORIES]) || 0,
       };
     };
 
     const fetchMonthlyTrend = async (startYM, endYM) => {
       const where = {
-        yearMonth: { [Op.between]: [startYM, endYM] },
+        yearMonth: buildMonthBetween(startYM, endYM),
       };
       if (portIds.length > 0) where.portId = { [Op.in]: portIds };
-      if (categoryIds.length > 0) where.categoryId = { [Op.in]: categoryIds };
+      if (categoryIds.length > 0)
+        where.categoryId = { [Op.in]: categoryIds };
 
       const records = await ImportRecord.findAll({
         where,
-        attributes: [
-          "yearMonth",
-          [fn("SUM", col("quantity")), "totalQuantity"],
-          [fn("SUM", col("value")), "totalValue"],
-        ],
+        attributes: ["yearMonth", ...buildAggregationAttributes()],
         include: [
           buildCategoryInclude({
             includeSuspended,
@@ -842,11 +851,14 @@ router.get("/policy-impact/:id", async (req, res) => {
         subQuery: false,
         raw: true,
       });
-      return records.map((r) => ({
-        yearMonth: r.yearMonth,
-        totalQuantity: parseFloat(r.totalQuantity) || 0,
-        totalValue: parseFloat(r.totalValue) || 0,
-      }));
+      return records.map((r) => {
+        const parsed = parseRawAggregation(r);
+        return {
+          yearMonth: r.yearMonth,
+          totalQuantity: parsed.totalQuantity,
+          totalValue: parsed.totalValue,
+        };
+      });
     };
 
     const [beforeStats, afterStats, beforeTrend, afterTrend] =
@@ -876,10 +888,8 @@ router.get("/policy-impact/:id", async (req, res) => {
       (c) => c.statusAtEffective?.status === "暂停",
     );
 
-    res.json({
-      code: 0,
-      message: "success",
-      data: {
+    res.json(
+      successResponse({
         policy: {
           id: policy.id,
           name: policy.name,
@@ -932,10 +942,10 @@ router.get("/policy-impact/:id", async (req, res) => {
           after: afterTrend,
         },
         hitRecordCount: hitCount,
-      },
-    });
+      }),
+    );
   } catch (error) {
-    res.status(500).json({ code: 1, message: error.message });
+    handleRouteError(res, error);
   }
 });
 
@@ -1037,10 +1047,8 @@ router.get("/policy-overview", async (req, res) => {
       }),
     );
 
-    res.json({
-      code: 0,
-      message: "success",
-      data: {
+    res.json(
+      successResponse({
         totalPolicies: policies.length,
         byStatus: {
           active: activePolicies.length,
@@ -1050,10 +1058,10 @@ router.get("/policy-overview", async (req, res) => {
         totalSuspendedCategories: allSuspendedCategoryIds.size,
         suspendedByPolicy,
         policies: summary,
-      },
-    });
+      }),
+    );
   } catch (error) {
-    res.status(500).json({ code: 1, message: error.message });
+    handleRouteError(res, error);
   }
 });
 
@@ -1079,10 +1087,11 @@ router.get("/policy-yoy/:id", async (req, res) => {
       ],
     });
     if (!policy) {
-      return res.status(404).json({ code: 1, message: "政策不存在" });
+      throw createError(ERROR_MESSAGES.POLICY_NOT_FOUND, 404);
     }
 
-    const checkYM = yearMonth || new Date().toISOString().substring(0, 7);
+    const checkYM =
+      yearMonth || new Date().toISOString().substring(0, 7);
     const currentYear = parseInt(checkYM.substring(0, 4));
     const currentMonth = checkYM.substring(5, 7);
 
@@ -1092,7 +1101,8 @@ router.get("/policy-yoy/:id", async (req, res) => {
     const buildBaseWhere = () => {
       const w = {};
       if (portIds.length > 0) w.portId = { [Op.in]: portIds };
-      if (categoryIds.length > 0) w.categoryId = { [Op.in]: categoryIds };
+      if (categoryIds.length > 0)
+        w.categoryId = { [Op.in]: categoryIds };
       return w;
     };
 
@@ -1104,14 +1114,14 @@ router.get("/policy-yoy/:id", async (req, res) => {
     const fetchSum = async (startYM, endYM) => {
       const where = {
         ...buildBaseWhere(),
-        yearMonth: { [Op.between]: [startYM, endYM] },
+        yearMonth: buildMonthBetween(startYM, endYM),
       };
       const result = await ImportRecord.findAll({
         where,
         attributes: [
-          [fn("SUM", col("quantity")), "qty"],
-          [fn("SUM", col("value")), "val"],
-          [fn("SUM", col("batch_count")), "batches"],
+          [fn("SUM", col("quantity")), FIELD_NAMES.QUANTITY],
+          [fn("SUM", col("value")), FIELD_NAMES.VALUE],
+          [fn("SUM", col("batch_count")), FIELD_NAMES.BATCHES],
         ],
         include: [
           buildCategoryInclude({
@@ -1122,23 +1132,23 @@ router.get("/policy-yoy/:id", async (req, res) => {
         raw: true,
       });
       return {
-        quantity: parseFloat(result[0]?.qty) || 0,
-        value: parseFloat(result[0]?.val) || 0,
-        batches: parseInt(result[0]?.batches) || 0,
+        quantity: parseFloat(result[0]?.[FIELD_NAMES.QUANTITY]) || 0,
+        value: parseFloat(result[0]?.[FIELD_NAMES.VALUE]) || 0,
+        batches: parseInt(result[0]?.[FIELD_NAMES.BATCHES]) || 0,
       };
     };
 
     const fetchMonthly = async (startYM, endYM) => {
       const where = {
         ...buildBaseWhere(),
-        yearMonth: { [Op.between]: [startYM, endYM] },
+        yearMonth: buildMonthBetween(startYM, endYM),
       };
       const records = await ImportRecord.findAll({
         where,
         attributes: [
           "yearMonth",
-          [fn("SUM", col("quantity")), "qty"],
-          [fn("SUM", col("value")), "val"],
+          [fn("SUM", col("quantity")), FIELD_NAMES.QUANTITY],
+          [fn("SUM", col("value")), FIELD_NAMES.VALUE],
         ],
         include: [
           buildCategoryInclude({
@@ -1153,8 +1163,8 @@ router.get("/policy-yoy/:id", async (req, res) => {
       });
       return records.map((r) => ({
         yearMonth: r.yearMonth,
-        quantity: parseFloat(r.qty) || 0,
-        value: parseFloat(r.val) || 0,
+        quantity: parseFloat(r[FIELD_NAMES.QUANTITY]) || 0,
+        value: parseFloat(r[FIELD_NAMES.VALUE]) || 0,
       }));
     };
 
@@ -1177,10 +1187,8 @@ router.get("/policy-yoy/:id", async (req, res) => {
       fetchMonthly(lastYearYTDStart, lastYearYTDEnd),
     ]);
 
-    res.json({
-      code: 0,
-      message: "success",
-      data: {
+    res.json(
+      successResponse({
         policy: {
           id: policy.id,
           name: policy.name,
@@ -1202,7 +1210,10 @@ router.get("/policy-yoy/:id", async (req, res) => {
             currentMonthData.quantity,
             lastYearMonthData.quantity,
           ),
-          valueYoY: calcYoY(currentMonthData.value, lastYearMonthData.value),
+          valueYoY: calcYoY(
+            currentMonthData.value,
+            lastYearMonthData.value,
+          ),
         },
         ytdComparison: {
           currentPeriod: `${currentYTDStart} ~ ${currentYTDEnd}`,
@@ -1216,10 +1227,10 @@ router.get("/policy-yoy/:id", async (req, res) => {
           currentYear: currentMonthly,
           lastYear: lastYearMonthly,
         },
-      },
-    });
+      }),
+    );
   } catch (error) {
-    res.status(500).json({ code: 1, message: error.message });
+    handleRouteError(res, error);
   }
 });
 
