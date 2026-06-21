@@ -8,6 +8,7 @@ const PolicyPort = require("../models/PolicyPort");
 const PolicyCategory = require("../models/PolicyCategory");
 const ImportRecordPolicy = require("../models/ImportRecordPolicy");
 const ImportRecord = require("../models/ImportRecord");
+const { getStatusAtDate } = require("../utils/categoryStatus");
 
 async function matchPoliciesForRecord(portId, categoryId, yearMonth) {
   const yearMonthDate = `${yearMonth}-01`;
@@ -85,7 +86,7 @@ router.get("/", async (req, res) => {
         {
           model: FruitCategory,
           as: "categories",
-          attributes: ["id", "name", "sourceCountry"],
+          attributes: ["id", "name", "sourceCountry", "status"],
           through: { attributes: [] },
         },
       ],
@@ -94,11 +95,32 @@ router.get("/", async (req, res) => {
       order: [["effectiveDate", "DESC"]],
     });
 
+    const policiesWithStatus = await Promise.all(
+      rows.map(async (policy) => {
+        const json = policy.toJSON();
+        if (json.categories && policy.effectiveDate) {
+          json.categories = await Promise.all(
+            json.categories.map(async (cat) => {
+              const statusAtEffective = await getStatusAtDate(
+                cat.id,
+                policy.effectiveDate,
+              );
+              return {
+                ...cat,
+                statusAtEffective,
+              };
+            }),
+          );
+        }
+        return json;
+      }),
+    );
+
     res.json({
       code: 0,
       message: "success",
       data: {
-        list: rows.map((r) => r.toJSON()),
+        list: policiesWithStatus,
         total: count,
         page: parseInt(page),
         pageSize: parseInt(pageSize),
@@ -135,11 +157,27 @@ router.get("/:id", async (req, res) => {
       where: { policyId: policy.id },
     });
 
+    const policyJson = policy.toJSON();
+    if (policyJson.categories && policy.effectiveDate) {
+      policyJson.categories = await Promise.all(
+        policyJson.categories.map(async (cat) => {
+          const statusAtEffective = await getStatusAtDate(
+            cat.id,
+            policy.effectiveDate,
+          );
+          return {
+            ...cat,
+            statusAtEffective,
+          };
+        }),
+      );
+    }
+
     res.json({
       code: 0,
       message: "success",
       data: {
-        ...policy.toJSON(),
+        ...policyJson,
         hitRecordCount: hitCount,
       },
     });

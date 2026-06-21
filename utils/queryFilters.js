@@ -1,4 +1,5 @@
 const { Op } = require("sequelize");
+const moment = require("moment");
 const sequelize = require("../config/database");
 const FruitCategory = require("../models/FruitCategory");
 
@@ -8,9 +9,40 @@ function buildCategoryValidityFilter(includeSuspended = false) {
   }
   return sequelize.literal(`
     (
-      "category"."status" != '暂停'
-      OR ("category"."status" = '暂停' AND "category"."suspension_date" IS NULL)
-      OR ("category"."status" = '暂停' AND strftime('%Y-%m', "category"."suspension_date") > "ImportRecord"."year_month")
+      NOT EXISTS (
+        SELECT 1
+        FROM category_status_histories csh
+        WHERE csh.category_id = "category"."id"
+          AND csh.status = '暂停'
+          AND csh.effective_date <= ("ImportRecord"."year_month" || '-31')
+          AND (csh.end_date IS NULL OR csh.end_date >= ("ImportRecord"."year_month" || '-01'))
+      )
+    )
+  `);
+}
+
+function buildCategoryValidityFilterForYearMonth(
+  yearMonth,
+  includeSuspended = false,
+) {
+  if (includeSuspended === true || includeSuspended === "true") {
+    return null;
+  }
+  const targetDate = `${yearMonth}-01`;
+  const endOfMonth = moment(yearMonth, "YYYY-MM")
+    .endOf("month")
+    .format("YYYY-MM-DD");
+
+  return sequelize.literal(`
+    (
+      NOT EXISTS (
+        SELECT 1
+        FROM category_status_histories csh
+        WHERE csh.category_id = "category"."id"
+          AND csh.status = '暂停'
+          AND csh.effective_date <= '${endOfMonth}'
+          AND (csh.end_date IS NULL OR csh.end_date >= '${targetDate}')
+      )
     )
   `);
 }
@@ -19,10 +51,13 @@ function buildCategoryInclude(extra = {}) {
   const {
     includeSuspended = false,
     sourceCountry,
+    yearMonth,
     attributes = ["id", "name", "sourceCountry", "status", "suspensionDate"],
   } = extra;
 
-  const validityFilter = buildCategoryValidityFilter(includeSuspended);
+  const validityFilter = yearMonth
+    ? buildCategoryValidityFilterForYearMonth(yearMonth, includeSuspended)
+    : buildCategoryValidityFilter(includeSuspended);
   const hasValidityFilter = validityFilter !== null;
 
   const whereParts = [];
@@ -55,5 +90,6 @@ function buildCategoryInclude(extra = {}) {
 
 module.exports = {
   buildCategoryValidityFilter,
+  buildCategoryValidityFilterForYearMonth,
   buildCategoryInclude,
 };

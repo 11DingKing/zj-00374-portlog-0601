@@ -12,6 +12,7 @@ const PolicyCategory = require("../models/PolicyCategory");
 const ImportRecordPolicy = require("../models/ImportRecordPolicy");
 
 const { buildCategoryInclude } = require("../utils/queryFilters");
+const { getStatusAtDate } = require("../utils/categoryStatus");
 
 function getYearFromYM(ym) {
   return parseInt(ym.substring(0, 4));
@@ -43,10 +44,18 @@ function buildYearMonthWhere({ yearMonth, startMonth, endMonth }) {
 
 router.get("/overview", async (req, res) => {
   try {
-    const { yearMonth, startMonth, endMonth, includeSuspended = "false" } =
-      req.query;
+    const {
+      yearMonth,
+      startMonth,
+      endMonth,
+      includeSuspended = "false",
+    } = req.query;
 
-    const recordWhere = buildYearMonthWhere({ yearMonth, startMonth, endMonth });
+    const recordWhere = buildYearMonthWhere({
+      yearMonth,
+      startMonth,
+      endMonth,
+    });
 
     const [portCount, categoryStats, importStats] = await Promise.all([
       Port.count(),
@@ -61,10 +70,7 @@ router.get("/overview", async (req, res) => {
           [fn("SUM", col("value")), "totalValue"],
           [fn("SUM", col("batch_count")), "totalBatches"],
           [fn("COUNT", fn("DISTINCT", col("port_id"))), "activePorts"],
-          [
-            fn("COUNT", fn("DISTINCT", col("category_id"))),
-            "activeCategories",
-          ],
+          [fn("COUNT", fn("DISTINCT", col("category_id"))), "activeCategories"],
         ],
         include: [
           buildCategoryInclude({
@@ -120,7 +126,11 @@ router.get("/by-port", async (req, res) => {
       includeSuspended = "false",
     } = req.query;
 
-    const recordWhere = buildYearMonthWhere({ yearMonth, startMonth, endMonth });
+    const recordWhere = buildYearMonthWhere({
+      yearMonth,
+      startMonth,
+      endMonth,
+    });
     if (portId) recordWhere.portId = portId;
 
     const categoryInclude = buildCategoryInclude({
@@ -188,7 +198,11 @@ router.get("/by-category", async (req, res) => {
       includeSuspended = "false",
     } = req.query;
 
-    const recordWhere = buildYearMonthWhere({ yearMonth, startMonth, endMonth });
+    const recordWhere = buildYearMonthWhere({
+      yearMonth,
+      startMonth,
+      endMonth,
+    });
     if (portId) recordWhere.portId = portId;
 
     const categoryAttrs = ["id", "name", "sourceCountry", "firstApprovalDate"];
@@ -257,7 +271,11 @@ router.get("/by-country", async (req, res) => {
       includeSuspended = "false",
     } = req.query;
 
-    const recordWhere = buildYearMonthWhere({ yearMonth, startMonth, endMonth });
+    const recordWhere = buildYearMonthWhere({
+      yearMonth,
+      startMonth,
+      endMonth,
+    });
     if (portId) recordWhere.portId = portId;
 
     const records = await ImportRecord.findAll({
@@ -565,10 +583,7 @@ router.get("/time-series", async (req, res) => {
       const yearExpr = sequelize.literal(
         "SUBSTR(`ImportRecord`.`year_month`, 1, 4)",
       );
-      attrs = [
-        [yearExpr, "year"],
-        ...baseAttrs,
-      ];
+      attrs = [[yearExpr, "year"], ...baseAttrs];
       groupArr = [yearExpr];
       orderArr = [[yearExpr, "ASC"]];
     } else if (dimension === "quarter") {
@@ -578,11 +593,7 @@ router.get("/time-series", async (req, res) => {
       const qExpr = sequelize.literal(
         "((CAST(SUBSTR(`ImportRecord`.`year_month`, 6, 2) AS INTEGER) - 1) / 3 + 1)",
       );
-      attrs = [
-        [yearExpr, "year"],
-        [qExpr, "quarter"],
-        ...baseAttrs,
-      ];
+      attrs = [[yearExpr, "year"], [qExpr, "quarter"], ...baseAttrs];
       groupArr = [yearExpr, qExpr];
       orderArr = [
         [yearExpr, "ASC"],
@@ -658,7 +669,10 @@ router.get("/port/:id/ranking", async (req, res) => {
     }
 
     const recordWhere = { portId };
-    Object.assign(recordWhere, buildYearMonthWhere({ yearMonth, startMonth, endMonth }));
+    Object.assign(
+      recordWhere,
+      buildYearMonthWhere({ yearMonth, startMonth, endMonth }),
+    );
     if (recordWhere.yearMonth === undefined) delete recordWhere.yearMonth;
 
     const records = await ImportRecord.findAll({
@@ -784,10 +798,7 @@ router.get("/policy-impact/:id", async (req, res) => {
           [fn("SUM", col("value")), "totalValue"],
           [fn("SUM", col("batch_count")), "totalBatches"],
           [fn("COUNT", fn("DISTINCT", col("port_id"))), "activePorts"],
-          [
-            fn("COUNT", fn("DISTINCT", col("category_id"))),
-            "activeCategories",
-          ],
+          [fn("COUNT", fn("DISTINCT", col("category_id"))), "activeCategories"],
         ],
         include: [
           buildCategoryInclude({
@@ -848,8 +859,21 @@ router.get("/policy-impact/:id", async (req, res) => {
 
     const hitCount = await ImportRecordPolicy.count({ where: { policyId } });
 
-    const suspendedCategories = policy.categories.filter(
-      (c) => c.status === "暂停",
+    const categoriesWithStatus = await Promise.all(
+      policy.categories.map(async (c) => {
+        const statusAtEffective = await getStatusAtDate(
+          c.id,
+          policy.effectiveDate,
+        );
+        return {
+          ...c.toJSON(),
+          statusAtEffective,
+        };
+      }),
+    );
+
+    const suspendedCategories = categoriesWithStatus.filter(
+      (c) => c.statusAtEffective?.status === "暂停",
     );
 
     res.json({
@@ -869,13 +893,13 @@ router.get("/policy-impact/:id", async (req, res) => {
           portCount: portIds.length,
           ports: policy.ports,
           categoryCount: categoryIds.length,
-          categories: policy.categories,
+          categories: categoriesWithStatus,
           suspendedCategoryCount: suspendedCategories.length,
           suspendedCategories: suspendedCategories.map((c) => ({
             id: c.id,
             name: c.name,
             sourceCountry: c.sourceCountry,
-            status: c.status,
+            statusAtEffective: c.statusAtEffective,
           })),
         },
         beforePolicy: {
@@ -950,11 +974,18 @@ router.get("/policy-overview", async (req, res) => {
     const suspendedByPolicy = [];
 
     for (const policy of policies) {
-      const suspended = policy.categories.filter((c) => c.status === "暂停");
-      if (suspended.length > 0) {
-        for (const c of suspended) {
-          allSuspendedCategoryIds.add(c.id);
+      const suspended = [];
+      for (const cat of policy.categories) {
+        const statusAtEffective = await getStatusAtDate(
+          cat.id,
+          policy.effectiveDate,
+        );
+        if (statusAtEffective?.status === "暂停") {
+          suspended.push(cat);
+          allSuspendedCategoryIds.add(cat.id);
         }
+      }
+      if (suspended.length > 0) {
         suspendedByPolicy.push({
           policyId: policy.id,
           policyName: policy.name,
@@ -978,20 +1009,33 @@ router.get("/policy-overview", async (req, res) => {
       hitCountMap[hc.policyId] = parseInt(hc.hitCount);
     }
 
-    const summary = policies.map((p) => ({
-      id: p.id,
-      name: p.name,
-      type: p.type,
-      status: p.status,
-      effectiveDate: p.effectiveDate,
-      expiryDate: p.expiryDate,
-      impactLevel: p.impactLevel,
-      affectedPortCount: p.ports.length,
-      affectedCategoryCount: p.categories.length,
-      suspendedCategoryCount: p.categories.filter((c) => c.status === "暂停")
-        .length,
-      hitRecordCount: hitCountMap[p.id] || 0,
-    }));
+    const summary = await Promise.all(
+      policies.map(async (p) => {
+        let suspendedCount = 0;
+        for (const cat of p.categories) {
+          const statusAtEffective = await getStatusAtDate(
+            cat.id,
+            p.effectiveDate,
+          );
+          if (statusAtEffective?.status === "暂停") {
+            suspendedCount++;
+          }
+        }
+        return {
+          id: p.id,
+          name: p.name,
+          type: p.type,
+          status: p.status,
+          effectiveDate: p.effectiveDate,
+          expiryDate: p.expiryDate,
+          impactLevel: p.impactLevel,
+          affectedPortCount: p.ports.length,
+          affectedCategoryCount: p.categories.length,
+          suspendedCategoryCount: suspendedCount,
+          hitRecordCount: hitCountMap[p.id] || 0,
+        };
+      }),
+    );
 
     res.json({
       code: 0,

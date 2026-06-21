@@ -8,6 +8,7 @@ const Policy = require("../models/Policy");
 const sequelize = require("../config/database");
 const { Op } = require("sequelize");
 const { buildCategoryInclude } = require("../utils/queryFilters");
+const { getStatusAtYearMonth } = require("../utils/categoryStatus");
 
 async function matchPoliciesForRecord(portId, categoryId, yearMonth) {
   const yearMonthDate = `${yearMonth}-01`;
@@ -150,7 +151,19 @@ router.get("/", async (req, res) => {
       ],
     });
 
-    const records = rows.map((r) => r.toJSON());
+    const records = await Promise.all(
+      rows.map(async (r) => {
+        const json = r.toJSON();
+        if (json.category) {
+          const statusAtMonth = await getStatusAtYearMonth(
+            json.categoryId,
+            json.yearMonth,
+          );
+          json.category.statusAtMonth = statusAtMonth;
+        }
+        return json;
+      }),
+    );
 
     res.json({
       code: 0,
@@ -191,7 +204,17 @@ router.get("/:id", async (req, res) => {
     if (!record) {
       return res.status(404).json({ code: 1, message: "记录不存在" });
     }
-    res.json({ code: 0, message: "success", data: record.toJSON() });
+
+    const json = record.toJSON();
+    if (json.category) {
+      const statusAtMonth = await getStatusAtYearMonth(
+        json.categoryId,
+        json.yearMonth,
+      );
+      json.category.statusAtMonth = statusAtMonth;
+    }
+
+    res.json({ code: 0, message: "success", data: json });
   } catch (error) {
     res.status(500).json({ code: 1, message: error.message });
   }
@@ -229,10 +252,12 @@ router.post("/", async (req, res) => {
       return res.status(400).json({ code: 1, message: "指定的品类不存在" });
     }
 
-    if (category.status !== "已准入") {
+    const statusAtMonth = await getStatusAtYearMonth(categoryId, yearMonth);
+    if (!statusAtMonth || statusAtMonth.status !== "已准入") {
+      const statusName = statusAtMonth ? statusAtMonth.status : "未知";
       return res.status(400).json({
         code: 1,
-        message: `该品类当前状态为"${category.status}"，不可记录进口数据`,
+        message: `该品类在 ${yearMonth} 时状态为"${statusName}"，不可记录该月份进口数据`,
       });
     }
 
@@ -356,8 +381,21 @@ router.post("/batch", async (req, res) => {
         }
 
         const category = await FruitCategory.findByPk(rec.categoryId);
-        if (!category || category.status !== "已准入") {
-          errors.push({ index: i, message: "品类不存在或未准入" });
+        if (!category) {
+          errors.push({ index: i, message: "品类不存在" });
+          continue;
+        }
+
+        const statusAtMonth = await getStatusAtYearMonth(
+          rec.categoryId,
+          rec.yearMonth,
+        );
+        if (!statusAtMonth || statusAtMonth.status !== "已准入") {
+          const statusName = statusAtMonth ? statusAtMonth.status : "未知";
+          errors.push({
+            index: i,
+            message: `品类在 ${rec.yearMonth} 时状态为"${statusName}"，不可记录`,
+          });
           continue;
         }
 

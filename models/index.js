@@ -200,6 +200,31 @@ const ImportRecordPolicy = sequelize.define(
   },
 );
 
+const CategoryStatusHistory = sequelize.define(
+  "CategoryStatusHistory",
+  {
+    id: { type: DataTypes.INTEGER, primaryKey: true, autoIncrement: true },
+    categoryId: { type: DataTypes.INTEGER, allowNull: false },
+    status: {
+      type: DataTypes.ENUM("拟备案", "已准入", "暂停"),
+      allowNull: false,
+    },
+    effectiveDate: { type: DataTypes.DATEONLY, allowNull: false },
+    endDate: { type: DataTypes.DATEONLY },
+    reason: { type: DataTypes.TEXT },
+    remarks: { type: DataTypes.TEXT },
+    sourcePolicyId: { type: DataTypes.INTEGER },
+  },
+  {
+    tableName: "category_status_histories",
+    comment: "品类状态变更历史表",
+    indexes: [
+      { fields: ["category_id", "effective_date"] },
+      { fields: ["effective_date"] },
+    ],
+  },
+);
+
 ImportRecord.belongsTo(Port, { foreignKey: "portId", as: "port" });
 ImportRecord.belongsTo(FruitCategory, {
   foreignKey: "categoryId",
@@ -241,6 +266,19 @@ Policy.belongsToMany(ImportRecord, {
   as: "importRecords",
 });
 
+FruitCategory.hasMany(CategoryStatusHistory, {
+  foreignKey: "categoryId",
+  as: "statusHistories",
+});
+CategoryStatusHistory.belongsTo(FruitCategory, {
+  foreignKey: "categoryId",
+  as: "category",
+});
+CategoryStatusHistory.belongsTo(Policy, {
+  foreignKey: "sourcePolicyId",
+  as: "sourcePolicy",
+});
+
 module.exports = {
   sequelize,
   Port,
@@ -250,4 +288,5 @@ module.exports = {
   PolicyPort,
   PolicyCategory,
   ImportRecordPolicy,
+  CategoryStatusHistory,
 };
